@@ -62,10 +62,10 @@ import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.catalog.components.LiquidBottomTab
 import com.kyant.backdrop.catalog.components.LiquidBottomTabs
 import com.kyant.backdrop.drawBackdrop
-import com.kyant.backdrop.effects.lens
-import com.kyant.shapes.Capsule
 import dev.amenhancer.backdrop.VibrantBlur
 import dev.amenhancer.backdrop.traceBackdrop
+import dev.amenhancer.glass.BottomBarGlass.refract
+import dev.amenhancer.glass.BottomBarGlass.rim
 import kotlin.math.roundToInt
 
 data class GlassTab(
@@ -211,6 +211,7 @@ fun GlassNavigation(
                     collapseReboundScale = collapseReboundScale,
                     expandReboundScale = expandReboundScale,
                     refractionContent = if (labelLayouts != null) { { tabContent(true) } } else null,
+                    bottomBarMaterial = style == GlassNavigationStyle.Stacked,
                 ) {
                     tabContent(false)
                 }
@@ -339,8 +340,8 @@ private fun BoxScope.DetachedSearchControl(
     }
     val radiusPx = with(density) { panelBlur.toPx() }
     val material = remember(radiusPx) { VibrantBlur(radiusPx) }
-    val containerColor = if (isSystemInDarkTheme()) Color(0xFF121212).copy(alpha = 0.4f)
-        else Color(0xFFFAFAFA).copy(alpha = 0.4f)
+    val isLight = !isSystemInDarkTheme()
+    val shape = GlassCollapseShapes.capsule(true)
     val selected = tab.id == selectedId
     BoxWithConstraints(
         Modifier.align(Alignment.BottomEnd).fillMaxWidth().height(rowHeight),
@@ -355,19 +356,19 @@ private fun BoxScope.DetachedSearchControl(
                 GlassBarCollapsePolicy.GAP_DP * density.density).roundToInt(),
             rowHeightPx.roundToInt(),
         ) else IntSize.Zero
-        val materialModifier = remember(backdrop, material, containerColor, minLayerSize) {
+        val materialModifier = remember(backdrop, material, isLight, minLayerSize) {
             Modifier.drawBackdrop(
                 backdrop = backdrop,
                 minLayerSize = material.paddedSize(minLayerSize),
                 clipCompositingStrategy = CompositingStrategy.Auto,
-                shape = { GlassCollapseShapes.capsule(true) },
+                shape = { shape },
                 effects = {
                     material.applyTo(this)
-                    val edge = minOf(24f.dp.toPx(), size.minDimension * 0.375f)
-                    lens(edge, edge)
+                    refract()
                 },
-                onDrawSurface = { drawRect(containerColor) },
-            )
+                highlight = null,
+                onDrawSurface = { drawRect(BottomBarGlass.surface(isLight)) },
+            ).rim(shape, isLight)
         }
         val controls = remember(rowWidthPx, rowHeightPx, density, tabsCount, leadingPx,
             collapseReboundScale, expandReboundScale) {
@@ -407,7 +408,7 @@ private fun BoxScope.DetachedSearchControl(
                 .then(materialModifier)
                 // Clipped to the capsule the glass draws: the layout node is square, so an
                 // unclipped indication would show a square behind a round button.
-                .clip(GlassCollapseShapes.capsule(true))
+                .clip(shape)
                 // Interactive only once it is on screen; below that the expanded tab strip holds
                 // the same destination.
                 .then(

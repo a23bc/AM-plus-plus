@@ -10,6 +10,7 @@
  * read continuous geometry during layout/drawing, reserve expanded effect-layer bounds,
  * avoid redundant offscreen clipping, suspend the unused refraction source layout, and
  * accept an optional refraction row that can reuse the visible labels' text layouts.
+ * The Sonify-inspired material only samples the page again for an active selection lens.
  * See backdrop/UPSTREAM.md and THIRD_PARTY_NOTICES.md.
  */
 
@@ -55,6 +56,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerId
@@ -87,7 +91,9 @@ import com.kyant.backdrop.effects.vibrancy
 import com.kyant.backdrop.highlight.Highlight
 import com.kyant.backdrop.shadow.InnerShadow
 import com.kyant.backdrop.shadow.Shadow
-import com.kyant.shapes.Capsule
+import dev.amenhancer.glass.BottomBarGlass
+import dev.amenhancer.glass.BottomBarGlass.refract
+import dev.amenhancer.glass.BottomBarGlass.rim
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
@@ -126,6 +132,8 @@ fun LiquidBottomTabs(
     optimizeCollapseRendering: Boolean = false,
     /** AM++: optional equivalent content for the semantically hidden refraction source only. */
     refractionContent: (@Composable RowScope.() -> Unit)? = null,
+    /** The shared tablet top navigation keeps its original material. */
+    bottomBarMaterial: Boolean = false,
     content: @Composable RowScope.() -> Unit
 ) {
     // AM++: preserve Apple's reselect action without changing drag/animation behavior.
@@ -135,9 +143,8 @@ fun LiquidBottomTabs(
     val accentColor = if (accentOverride != Color.Unspecified) accentOverride else
         if (isLightTheme) Color(0xFF0088FF)
         else Color(0xFF0091FF)
-    val containerColor =
-        if (isLightTheme) Color(0xFFFAFAFA).copy(0.4f)
-        else Color(0xFF121212).copy(0.4f)
+    val containerColor = if (bottomBarMaterial) BottomBarGlass.surface(isLightTheme)
+        else BottomBarGlass.legacySurface(isLightTheme)
 
     val tabsBackdrop = rememberLayerBackdrop()
 
@@ -284,7 +291,7 @@ fun LiquidBottomTabs(
         var currentIndex by remember(selectedTabIndex) {
             mutableIntStateOf(selectedTabIndex())
         }
-        val dampedDragAnimation = remember(animationScope) {
+        val dampedDragAnimation = remember(animationScope, bottomBarMaterial) {
             DampedDragAnimation(
                 animationScope = animationScope,
                 initialValue = selectedTabIndex().toFloat(),
@@ -292,8 +299,8 @@ fun LiquidBottomTabs(
                 visibilityThreshold = 0.001f,
                 initialScale = 1f,
                 onTap = { selectedTabClick.value?.invoke(currentIndex) },
-                pressedScale = 1.5f,
-                pressedScaleY = 1.45f,
+                pressedScale = if (bottomBarMaterial) 1.3f else 1.5f,
+                pressedScaleY = if (bottomBarMaterial) 1.3f else 1.45f,
                 // Only the thumb's own gesture may light the highlight. A tap on another tab
                 // selects that tab without lighting the thumb while it settles there.
                 onDragStarted = {
@@ -377,16 +384,25 @@ fun LiquidBottomTabs(
             interactiveHighlight.releasePress()
         }
 
-        val panelMaterial = if (optimizeCollapseRendering) {
-            remember(backdrop, panelBlur, containerColor, dampedDragAnimation, material, panelLayerSize) {
-                glassPanelMaterial(backdrop, panelBlur, containerColor, dampedDragAnimation, material, panelLayerSize)
+        val panelMaterial = remember(backdrop, panelBlur, containerColor, isLightTheme, dampedDragAnimation,
+            material, panelLayerSize, bottomBarMaterial) {
+            glassPanelMaterial(backdrop, panelBlur, containerColor, isLightTheme, dampedDragAnimation,
+                material, panelLayerSize, bottomBarMaterial)
+        }
+        val pressingTabs by remember(dampedDragAnimation) {
+            derivedStateOf { dampedDragAnimation.pressProgress > BottomBarGlass.PRESS_THRESHOLD }
+        }
+        // At rest the indicator just overlays the already visible glass with accent glyphs.
+        // Only a held/moving droplet needs its own refracted copy of the page behind those glyphs.
+        val samplePageForSelection = !bottomBarMaterial || pressingTabs
+        val refractionMaterial = if (samplePageForSelection) {
+            remember(backdrop, panelBlur, containerColor, dampedDragAnimation, material,
+                refractionLayerSize, interactiveHighlight, bottomBarMaterial) {
+                glassRefractionMaterial(backdrop, panelBlur, containerColor, dampedDragAnimation,
+                    material, refractionLayerSize, bottomBarMaterial)
+                    .then(interactiveHighlight.modifier)
             }
-        } else glassPanelMaterial(backdrop, panelBlur, containerColor, dampedDragAnimation, null)
-        val refractionMaterial = if (optimizeCollapseRendering) {
-            remember(backdrop, panelBlur, containerColor, dampedDragAnimation, material, refractionLayerSize) {
-                glassRefractionMaterial(backdrop, panelBlur, containerColor, dampedDragAnimation, material, refractionLayerSize)
-            }
-        } else glassRefractionMaterial(backdrop, panelBlur, containerColor, dampedDragAnimation, null)
+        } else Modifier
         // Keep the source nodes/layers alive, but do not measure or place their subtree when
         // the selection droplet has no need for it. Expanding places it again before drawing.
         val expandedVisible = gates.expandedVisible
@@ -443,7 +459,6 @@ fun LiquidBottomTabs(
                         translationY = readFrame().drop
                     }
                     .then(refractionMaterial)
-                    .then(interactiveHighlight.modifier)
                     // `required*` to match the backplate above: this layer is invisible but is what
                     // the droplet refracts, so a coerced size would refract a strip that no longer
                     // lines up with the glass.
@@ -472,25 +487,21 @@ fun LiquidBottomTabs(
         // layer here: the droplet's own surface, highlight and shadow are drawn by `drawBackdrop`
         // and would escape the alpha, leaving a sliver on the capsule.
         if (gates.expandedVisible) {
-            val selectionBackdrop = rememberCombinedBackdrop(backdrop, tabsBackdrop)
-            val thumbMaterial = if (optimizeCollapseRendering) {
-                remember(selectionBackdrop, dampedDragAnimation, isLightTheme, selectionLayerSize) {
-                    glassSelectionMaterial(selectionBackdrop, dampedDragAnimation, isLightTheme, selectionLayerSize,
-                        collapseOutline = true)
-                }
-            } else glassSelectionMaterial(selectionBackdrop, dampedDragAnimation, isLightTheme)
+            val pressedBackdrop = rememberCombinedBackdrop(backdrop, tabsBackdrop)
+            val selectionBackdrop = if (samplePageForSelection) pressedBackdrop else tabsBackdrop
+            val thumbMaterial = remember(selectionBackdrop, dampedDragAnimation, isLightTheme, isLtr, tabsCount,
+                selectionLayerSize, optimizeCollapseRendering, bottomBarMaterial) {
+                glassSelectionMaterial(selectionBackdrop, dampedDragAnimation, isLightTheme, isLtr, tabsCount,
+                    selectionLayerSize, collapseOutline = optimizeCollapseRendering, bottomBarMaterial)
+            }
             Box(
                 Modifier
                     .padding(horizontal = 4f.dp)
                     .graphicsLayer {
                         val current = readFrame()
-                        val tabWidth = current.geometry.tabWidth
+                        val index = dampedDragAnimation.value.fastCoerceIn(0f, (tabsCount - 1).toFloat())
                         val panelOffset = readPanelOffset()
-                        translationX =
-                            if (leadingPx == 0f) {
-                                if (isLtr) dampedDragAnimation.value * tabWidth + panelOffset
-                                else size.width - (dampedDragAnimation.value + 1f) * tabWidth + panelOffset
-                            } else current.geometry.thumbOffset(dampedDragAnimation.value, isLtr) + panelOffset
+                        translationX = current.geometry.thumbTranslation(index, isLtr) + panelOffset
                         translationY = current.drop
                     }
                     .then(thumbMaterial)
@@ -536,36 +547,42 @@ fun LiquidBottomTabs(
     }
 }
 
-// Material modifiers are independent of animated geometry; only opted-in hosts retain them.
+// Material modifiers stay stable as the collapse changes layout bounds.
 private fun glassPanelMaterial(
-    backdrop: Backdrop, panelBlur: androidx.compose.ui.unit.Dp, containerColor: Color,
+    backdrop: Backdrop, panelBlur: androidx.compose.ui.unit.Dp, containerColor: Color, isLight: Boolean,
     dampedDragAnimation: DampedDragAnimation, material: VibrantBlur?,
-    minLayerSize: IntSize = IntSize.Zero,
-): Modifier = Modifier.drawBackdrop(
-    backdrop = backdrop,
-    minLayerSize = material?.paddedSize(minLayerSize) ?: minLayerSize,
-    clipCompositingStrategy = if (minLayerSize != IntSize.Zero) CompositingStrategy.Auto else CompositingStrategy.Offscreen,
-    shape = { GlassCollapseShapes.capsule(material != null) },
-    effects = {
-        if (material == null) {
-            vibrancy()
-            blur(panelBlur.toPx())
-        } else material.applyTo(this)
-        lens(24f.dp.toPx(), 24f.dp.toPx())
-    },
-    layerBlock = {
-        val progress = dampedDragAnimation.pressProgress
-        val scale = dev.amenhancer.glass.GlassPressGeometry.panelScale(size.width, 8f.dp.toPx(), progress)
-        scaleX = scale
-        scaleY = scale
-    },
-    onDrawSurface = { drawRect(containerColor) }
-)
+    minLayerSize: IntSize, bottomBarMaterial: Boolean,
+): Modifier {
+    val shape = GlassCollapseShapes.capsule(material != null)
+    val expansion = if (bottomBarMaterial) 16.dp else 8.dp
+    val panel = Modifier.drawBackdrop(
+        backdrop = backdrop,
+        minLayerSize = material?.paddedSize(minLayerSize) ?: minLayerSize,
+        clipCompositingStrategy = if (minLayerSize != IntSize.Zero) CompositingStrategy.Auto else CompositingStrategy.Offscreen,
+        shape = { shape },
+        effects = {
+            if (material == null) {
+                vibrancy()
+                blur(panelBlur.toPx())
+            } else material.applyTo(this)
+            if (bottomBarMaterial) refract() else lens(24.dp.toPx(), 24.dp.toPx())
+        },
+        highlight = if (bottomBarMaterial) null else ({ Highlight.Default }),
+        layerBlock = {
+            val progress = dampedDragAnimation.pressProgress
+            val scale = dev.amenhancer.glass.GlassPressGeometry.panelScale(size.width, expansion.toPx(), progress)
+            scaleX = scale
+            scaleY = scale
+        },
+        onDrawSurface = { drawRect(containerColor) },
+    )
+    return if (bottomBarMaterial) panel.rim(shape, isLight) else panel
+}
 
 private fun glassRefractionMaterial(
     backdrop: Backdrop, panelBlur: androidx.compose.ui.unit.Dp, containerColor: Color,
     dampedDragAnimation: DampedDragAnimation, material: VibrantBlur?,
-    minLayerSize: IntSize = IntSize.Zero,
+    minLayerSize: IntSize, bottomBarMaterial: Boolean,
 ): Modifier = Modifier.drawBackdrop(
     backdrop = backdrop,
     minLayerSize = material?.paddedSize(minLayerSize) ?: minLayerSize,
@@ -577,67 +594,65 @@ private fun glassRefractionMaterial(
             vibrancy()
             blur(panelBlur.toPx())
         } else material.applyTo(this)
-        lens(
-            24f.dp.toPx() * progress,
-            24f.dp.toPx() * progress
-        )
+        if (bottomBarMaterial) refract(press = progress) else lens(24.dp.toPx() * progress, 24.dp.toPx() * progress)
     },
-    highlight = {
-        val progress = dampedDragAnimation.pressProgress
-        Highlight.Default.copy(alpha = progress)
-    },
+    // The hidden row is sampled inside the backplate; its outline and shadow aren't visible glass.
+    highlight = if (bottomBarMaterial) null else ({ Highlight.Default.copy(alpha = dampedDragAnimation.pressProgress) }),
+    shadow = if (bottomBarMaterial) null else ({ Shadow.Default }),
     onDrawSurface = { drawRect(containerColor) }
 )
 
 private fun glassSelectionMaterial(
-    backdrop: Backdrop, dampedDragAnimation: DampedDragAnimation, isLightTheme: Boolean,
-    minLayerSize: IntSize = IntSize.Zero,
-    collapseOutline: Boolean = false,
-): Modifier = Modifier.drawBackdrop(
-    backdrop = backdrop,
-    minLayerSize = minLayerSize,
-    clipCompositingStrategy = if (minLayerSize != IntSize.Zero) CompositingStrategy.Auto else CompositingStrategy.Offscreen,
-    shape = { GlassCollapseShapes.capsule(collapseOutline) },
-    effects = {
-        val progress = dampedDragAnimation.pressProgress
-        lens(
-            10f.dp.toPx() * progress,
-            14f.dp.toPx() * progress,
-            chromaticAberration = true
-        )
-    },
-    highlight = {
-        val progress = dampedDragAnimation.pressProgress
-        Highlight.Default.copy(alpha = progress)
-    },
-    shadow = {
-        val progress = dampedDragAnimation.pressProgress
-        Shadow(alpha = progress)
-    },
-    innerShadow = {
-        val progress = dampedDragAnimation.pressProgress
-        InnerShadow(
-            radius = 8f.dp * progress,
-            alpha = progress
-        )
-    },
-    layerBlock = {
-        scaleX = dampedDragAnimation.scaleX
-        scaleY = dampedDragAnimation.scaleY
-        val velocity = dampedDragAnimation.velocity / 10f * dampedDragAnimation.pressProgress
-        scaleX /= 1f - (velocity * 0.75f).fastCoerceIn(-0.2f, 0.2f)
-        scaleY *= 1f - (velocity * 0.25f).fastCoerceIn(-0.2f, 0.2f)
-    },
-    onDrawSurface = {
-        val progress = dampedDragAnimation.pressProgress
-        drawRect(
-            if (isLightTheme) Color.Black.copy(0.1f)
-            else Color.White.copy(0.1f),
-            alpha = 1f - progress
-        )
-        drawRect(Color.Black.copy(alpha = 0.03f * progress))
-    }
-)
+    backdrop: Backdrop, dampedDragAnimation: DampedDragAnimation, isLightTheme: Boolean, isLtr: Boolean,
+    tabsCount: Int, minLayerSize: IntSize, collapseOutline: Boolean, bottomBarMaterial: Boolean,
+): Modifier {
+    val shape = GlassCollapseShapes.capsule(collapseOutline)
+    val shade = if (isLightTheme) Color.Black else Color.White
+    val idleShade: (DrawScope.() -> Unit)? = if (bottomBarMaterial) ({
+        // Tint the visible panel before drawing the accent glyphs, not a second copy of the page.
+        drawOutline(shape.createOutline(size, layoutDirection, this), shade,
+            alpha = 0.1f * (1f - dampedDragAnimation.pressProgress))
+    }) else null
+    return Modifier.drawBackdrop(
+        backdrop = backdrop,
+        minLayerSize = minLayerSize,
+        clipCompositingStrategy = if (minLayerSize != IntSize.Zero) CompositingStrategy.Auto else CompositingStrategy.Offscreen,
+        shape = { shape },
+        effects = {
+            val progress = dampedDragAnimation.pressProgress
+            lens(10.dp.toPx() * progress, 14.dp.toPx() * progress, chromaticAberration = true)
+        },
+        highlight = {
+            val progress = dampedDragAnimation.pressProgress
+            if (progress <= BottomBarGlass.PRESS_THRESHOLD) null else Highlight.Default.copy(alpha = progress)
+        },
+        shadow = {
+            val progress = dampedDragAnimation.pressProgress
+            if (progress <= BottomBarGlass.PRESS_THRESHOLD) null else Shadow(alpha = progress)
+        },
+        innerShadow = {
+            val progress = dampedDragAnimation.pressProgress
+            if (progress <= BottomBarGlass.PRESS_THRESHOLD) null else InnerShadow(radius = 8.dp * progress, alpha = progress)
+        },
+        layerBlock = {
+            if (bottomBarMaterial) {
+                val position = (dampedDragAnimation.value / (tabsCount - 1).coerceAtLeast(1)).fastCoerceIn(0f, 1f)
+                transformOrigin = TransformOrigin(if (isLtr) position else 1f - position, 0.5f)
+            }
+            scaleX = dampedDragAnimation.scaleX
+            scaleY = dampedDragAnimation.scaleY
+            val velocity = dampedDragAnimation.velocity / 10f * dampedDragAnimation.pressProgress
+            scaleX /= 1f - (velocity * 0.75f).fastCoerceIn(-0.2f, 0.2f)
+            scaleY *= 1f - (velocity * 0.25f).fastCoerceIn(-0.2f, 0.2f)
+        },
+        onDrawBehind = idleShade,
+        onDrawSurface = {
+            val progress = dampedDragAnimation.pressProgress
+            if (!bottomBarMaterial) drawRect(shade.copy(0.1f), alpha = 1f - progress)
+            if (progress > BottomBarGlass.PRESS_THRESHOLD) drawRect(Color.Black.copy(alpha = 0.03f * progress))
+        },
+    )
+}
 
 private data class CollapseFrame(
     val progress: Float,

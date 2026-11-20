@@ -11,8 +11,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.lerp as lerpColor
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.util.fastCoerceAtMost
 import androidx.compose.ui.util.lerp
@@ -20,13 +20,15 @@ import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.catalog.utils.InteractiveHighlight
 import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.blur
-import com.kyant.backdrop.effects.lens
 import com.kyant.backdrop.effects.vibrancy
+import com.kyant.backdrop.highlight.Highlight
 import com.kyant.shapes.Capsule
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import dev.amenhancer.backdrop.VibrantBlur
+import dev.amenhancer.glass.BottomBarGlass.refract
+import dev.amenhancer.glass.BottomBarGlass.rim
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -53,8 +55,10 @@ fun NativeLiquidButton(
     capsuleShape: Shape = Capsule(),
     transformContent: (Float, Float, Float, Float) -> Unit,
 ) {
-    val containerColor = if (isSystemInDarkTheme()) Color(0xFF121212).copy(alpha = 0.4f)
-        else Color(0xFFFAFAFA).copy(alpha = 0.4f)
+    val isLight = !isSystemInDarkTheme()
+    val playerColor = BottomBarGlass.legacySurface(isLight)
+    val containerColor = lerpColor(BottomBarGlass.surface(isLight), playerColor, expansion)
+    val shape = if (expansion == 0f) capsuleShape else RoundedCornerShape(lerp(miniHeightDp / 2f, 24f, expansion).dp)
     val scope = rememberCoroutineScope()
     val highlight = remember(scope) { InteractiveHighlight(scope) }
     val material = if (minLayerSize != IntSize.Zero) {
@@ -77,16 +81,15 @@ fun NativeLiquidButton(
             minLayerSize = material?.paddedSize(minLayerSize) ?: IntSize.Zero,
             clipCompositingStrategy = if (autoClip) androidx.compose.ui.graphics.CompositingStrategy.Auto
                 else androidx.compose.ui.graphics.CompositingStrategy.Offscreen,
-            shape = { if (expansion == 0f) capsuleShape else RoundedCornerShape(lerp(miniHeightDp / 2f, 24f, expansion).dp) },
+            shape = { shape },
             effects = {
                 if (material == null) {
                     vibrancy()
                     blur(panelBlur.toPx())
                 } else material.applyTo(this)
-                // Keep the capsule center outside refraction, including compact layouts.
-                val refraction = minOf(24f.dp.toPx(), size.minDimension * 0.375f)
-                lens(refraction, refraction)
+                refract(playerExpansion = expansion)
             },
+            highlight = { if (expansion > 0f) Highlight.Default.copy(alpha = expansion) else null },
             onDrawSurface = { drawRect(containerColor) },
             layerBlock = {
                 val width = size.width
@@ -105,6 +108,7 @@ fun NativeLiquidButton(
                     transformContent(scaleX, scaleY, translationX, translationY)
                 }
             },
-        ).then(highlight.modifier),
+        ).rim(shape, isLight, opacity = 1f - expansion)
+            .then(highlight.modifier),
     )
 }
