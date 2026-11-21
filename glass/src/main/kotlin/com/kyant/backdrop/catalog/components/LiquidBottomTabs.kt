@@ -90,6 +90,7 @@ import dev.amenhancer.glass.BottomBarGlass.refract
 import dev.amenhancer.glass.BottomBarGlass.rim
 import dev.amenhancer.glass.GlassBarCollapseLayout
 import dev.amenhancer.glass.GlassBarCollapsePolicy
+import dev.amenhancer.glass.GlassBarControls
 import dev.amenhancer.glass.GlassBarFusion
 import dev.amenhancer.glass.GlassCollapseShapes
 import dev.amenhancer.glass.GlassPolicy
@@ -138,6 +139,8 @@ fun LiquidBottomTabs(
     bottomBarMaterial: Boolean = false,
     /** Replaces the last tab during scroll collapse; only its label fades out. */
     detachedSearchContent: (@Composable (labelAlpha: () -> Float) -> Unit)? = null,
+    /** Continuous main-tab faces that remain visible through compact rest, including selection. */
+    collapsingTabs: (@Composable (controls: () -> GlassBarControls) -> Unit)? = null,
     content: @Composable RowScope.(searchSeparated: Boolean) -> Unit
 ) {
     // AM++: preserve Apple's reselect action without changing drag/animation behavior.
@@ -413,7 +416,8 @@ fun LiquidBottomTabs(
         } else Modifier
         // Keep the source nodes/layers alive, but do not measure or place their subtree when
         // the selection droplet has no need for it. Expanding places it again before drawing.
-        val expandedVisible = gates.expandedVisible
+        val movingTabs = collapsingTabs != null && detachedSearch && gates.searchSeparated
+        val expandedVisible = gates.expandedVisible && !movingTabs
         val expandedLayout = if (optimizeCollapseRendering) Modifier.layout { measurable, constraints ->
             if (expandedVisible) {
                 val child = measurable.measure(constraints)
@@ -506,7 +510,7 @@ fun LiquidBottomTabs(
 
         // The moving search face takes its own selection styling. Other indicators fade with
         // their tabs and are omitted entirely once those tabs are no longer drawn.
-        if (gates.expandedVisible && (!gates.searchSeparated || selectedTabIndex() != tabsCount - 1)) {
+        if (gates.expandedVisible && !movingTabs && (!gates.searchSeparated || selectedTabIndex() != tabsCount - 1)) {
             val pressedBackdrop = rememberCombinedBackdrop(backdrop, tabsBackdrop)
             val selectionBackdrop = if (samplePageForSelection) pressedBackdrop else tabsBackdrop
             val thumbMaterial = remember(selectionBackdrop, dampedDragAnimation, isLightTheme, isLtr, tabsCount,
@@ -539,6 +543,11 @@ fun LiquidBottomTabs(
                     .collapseSize(optimizeCollapseRendering, density,
                         widthPx = { readFrame().geometry.tabWidth.coerceAtLeast(density.density) })
             )
+        }
+
+        if (collapsingTabs != null && movingTabs) {
+            val readControls = remember(readFrame) { { readFrame().controls } }
+            collapsingTabs(readControls)
         }
 
         // AM++ scroll collapse: the withdrawn capsule's replacement face. It carries the
