@@ -11,6 +11,7 @@
  * avoid redundant offscreen clipping, suspend the unused refraction source layout, and
  * accept an optional refraction row that can reuse the visible labels' text layouts.
  * The Sonify-inspired material only samples the page again for an active selection lens.
+ * During scroll collapse the search face leaves the row while one fused backplate joins both sides.
  * See backdrop/UPSTREAM.md and THIRD_PARTY_NOTICES.md.
  */
 
@@ -27,14 +28,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.requiredHeight
-import androidx.compose.foundation.layout.requiredWidth
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -48,8 +46,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.layout.layout
-import dev.amenhancer.backdrop.VibrantBlur
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
@@ -64,6 +60,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -82,18 +79,23 @@ import com.kyant.backdrop.catalog.utils.DampedDragAnimation
 import com.kyant.backdrop.catalog.utils.InteractiveHighlight
 import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.blur
-import dev.amenhancer.glass.GlassPolicy
-import dev.amenhancer.glass.collapseSize
-import dev.amenhancer.glass.collapseAlpha
-import dev.amenhancer.glass.GlassCollapseShapes
 import com.kyant.backdrop.effects.lens
 import com.kyant.backdrop.effects.vibrancy
 import com.kyant.backdrop.highlight.Highlight
 import com.kyant.backdrop.shadow.InnerShadow
 import com.kyant.backdrop.shadow.Shadow
+import dev.amenhancer.backdrop.VibrantBlur
 import dev.amenhancer.glass.BottomBarGlass
 import dev.amenhancer.glass.BottomBarGlass.refract
 import dev.amenhancer.glass.BottomBarGlass.rim
+import dev.amenhancer.glass.GlassBarCollapseLayout
+import dev.amenhancer.glass.GlassBarCollapsePolicy
+import dev.amenhancer.glass.GlassBarFusion
+import dev.amenhancer.glass.GlassCollapseShapes
+import dev.amenhancer.glass.GlassPolicy
+import dev.amenhancer.glass.GlassTabGeometry
+import dev.amenhancer.glass.collapseAlpha
+import dev.amenhancer.glass.collapseSize
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
@@ -131,10 +133,12 @@ fun LiquidBottomTabs(
     /** Only collapse-capable hosts reuse fixed material effects and suspend the hidden source. */
     optimizeCollapseRendering: Boolean = false,
     /** AM++: optional equivalent content for the semantically hidden refraction source only. */
-    refractionContent: (@Composable RowScope.() -> Unit)? = null,
+    refractionContent: (@Composable RowScope.(searchSeparated: Boolean) -> Unit)? = null,
     /** The shared tablet top navigation keeps its original material. */
     bottomBarMaterial: Boolean = false,
-    content: @Composable RowScope.() -> Unit
+    /** Replaces the last tab during scroll collapse; only its label fades out. */
+    detachedSearchContent: (@Composable (labelAlpha: () -> Float) -> Unit)? = null,
+    content: @Composable RowScope.(searchSeparated: Boolean) -> Unit
 ) {
     // AM++: preserve Apple's reselect action without changing drag/animation behavior.
     val selectedTabClick = androidx.compose.runtime.rememberUpdatedState(onSelectedTabClick)
@@ -192,9 +196,10 @@ fun LiquidBottomTabs(
      * lambda, so this scope recomposes when the gate flips and not on every animation frame.
      */
     val collapseProgressState = rememberUpdatedState(collapseProgress)
-    val dragEnabled by remember {
+    val detachedSearch = detachedSearchContent != null && optimizeCollapseRendering && bottomBarMaterial
+    val dragEnabled by remember(detachedSearch) {
         derivedStateOf {
-            dev.amenhancer.glass.GlassBarCollapsePolicy.dragEnabled(collapseProgressState.value())
+            GlassBarCollapsePolicy.dragEnabled(collapseProgressState.value(), detachedSearch)
         }
     }
 
@@ -214,13 +219,13 @@ fun LiquidBottomTabs(
         // overshoot stays visible; the clamped value drives alpha and input gating, where a
         // value outside [0, 1] would be invalid.
         val expandedWidthPx = constraints.maxWidth.toFloat()
-        val expandedPanelHeightPx = with(density) { panelHeight.toPx() }
-        val controlPx = with(density) { dev.amenhancer.glass.GlassBarCollapsePolicy.CONTROL_DP.dp.toPx() }
+        val expandedPanelHeightPx = constraints.maxHeight.toFloat()
+        val controlPx = with(density) { GlassBarCollapsePolicy.CONTROL_DP.dp.toPx() }
         // The panel's width, height and bottom-anchored placement come from the shared entry point,
         // the one the host's native touch hit test calls, so the drawn capsule and the region that
         // answers for it cannot drift apart.
         fun frame(progress: Float): CollapseFrame {
-            val controls = dev.amenhancer.glass.GlassBarCollapseLayout.controls(
+            val controls = GlassBarCollapseLayout.controls(
                 rowWidthPx = expandedWidthPx,
                 rowHeightPx = expandedPanelHeightPx,
                 density = density.density,
@@ -229,22 +234,20 @@ fun LiquidBottomTabs(
                 collapseReboundScale = collapseReboundScale,
                 expandReboundScale = expandReboundScale,
                 leadingWidthPx = leadingPx,
+                detachedSearch = detachedSearch,
             )
             // Cells follow clamped travel; the material alone carries the rebound.
-            val restingWidthPx = dev.amenhancer.glass.GlassBarCollapsePolicy.lerp(
-                expandedWidthPx, controlPx,
-                dev.amenhancer.glass.GlassBarCollapsePolicy.progress(progress),
-            )
+            val restingWidthPx = controls.restingTabsWidth
             val collapseDropPx = controls.top - (expandedPanelHeightPx - controls.height) / 2f
-            val expandedContentAlpha = dev.amenhancer.glass.GlassBarCollapsePolicy.expandedContentAlpha(progress)
-            val compactContentAlpha = dev.amenhancer.glass.GlassBarCollapsePolicy.compactContentAlpha(progress)
-            val geometry = dev.amenhancer.glass.GlassTabGeometry(restingWidthPx, panelInset, leadingPx, tabsCount)
+            val expandedContentAlpha = GlassBarCollapsePolicy.expandedContentAlpha(progress)
+            val compactContentAlpha = GlassBarCollapsePolicy.compactContentAlpha(progress)
+            val geometry = GlassTabGeometry(restingWidthPx, panelInset, leadingPx, tabsCount)
             return CollapseFrame(progress, controls, restingWidthPx, geometry, collapseDropPx,
                 expandedContentAlpha, compactContentAlpha)
         }
         val readFrame: () -> CollapseFrame = if (optimizeCollapseRendering) {
             val state = remember(expandedWidthPx, expandedPanelHeightPx, density, tabsCount,
-                leadingPx, collapseReboundScale, expandReboundScale) {
+                leadingPx, collapseReboundScale, expandReboundScale, detachedSearch) {
                 derivedStateOf { frame(collapseProgressState.value()) }
             }
             remember(state) { { state.value } }
@@ -256,16 +259,19 @@ fun LiquidBottomTabs(
             derivedStateOf {
                 val current = readFrame()
                 CollapseGates(current.expandedAlpha > 0.001f, current.compactAlpha > 0.001f,
-                    dev.amenhancer.glass.GlassBarCollapsePolicy.compactInteractive(current.progress),
-                    current.progress != 0f && current.progress != 1f)
+                    GlassBarCollapsePolicy.compactInteractive(current.progress),
+                    current.progress != 0f && current.progress != 1f,
+                    current.controls.searchSeparated, current.controls.sharedSurface)
             }
         }
         // Reserve the expanded material bounds, including the policy's maximum rebound room.
         // Stable endpoints return to their actual allocation; only the transition reserves space.
         // Layout, lens uniforms and hit regions always use the current geometry.
         val reserveLayer = optimizeCollapseRendering && gates.reserveLayer
+        val expandedTabWidth = GlassTabGeometry(expandedWidthPx, panelInset, leadingPx, tabsCount).tabWidth
+        val gapPx = GlassBarCollapsePolicy.GAP_DP * density.density
         val panelLayerSize = if (reserveLayer) IntSize(
-            (expandedWidthPx + dev.amenhancer.glass.GlassBarCollapsePolicy.GAP_DP * density.density).fastRoundToInt(),
+            (expandedWidthPx + gapPx).fastRoundToInt(),
             expandedPanelHeightPx.fastRoundToInt(),
         ) else IntSize.Zero
         val refractionLayerSize = if (reserveLayer) IntSize(
@@ -273,13 +279,15 @@ fun LiquidBottomTabs(
             (expandedPanelHeightPx - 8f * density.density).fastRoundToInt().coerceAtLeast(0),
         ) else IntSize.Zero
         val selectionLayerSize = if (reserveLayer) IntSize(
-            dev.amenhancer.glass.GlassTabGeometry(expandedWidthPx, panelInset, leadingPx, tabsCount)
-                .tabWidth.fastRoundToInt().coerceAtLeast(1),
+            expandedTabWidth.fastRoundToInt().coerceAtLeast(1),
             refractionLayerSize.height,
         ) else IntSize.Zero
 
         val panelOffsetState = remember(density, readFrame) {
-            derivedStateOf { squeezeOffset(readFrame().restingWidth) }
+            derivedStateOf {
+                val current = readFrame()
+                if (current.controls.searchSeparated) 0f else squeezeOffset(current.restingWidth)
+            }
         }
         val readPanelOffset = remember(panelOffsetState) { { panelOffsetState.value } }
 
@@ -385,20 +393,20 @@ fun LiquidBottomTabs(
         }
 
         val panelMaterial = remember(backdrop, panelBlur, containerColor, isLightTheme, dampedDragAnimation,
-            material, panelLayerSize, bottomBarMaterial) {
-            glassPanelMaterial(backdrop, panelBlur, containerColor, isLightTheme, dampedDragAnimation,
-                material, panelLayerSize, bottomBarMaterial)
+            material, panelLayerSize, bottomBarMaterial, gates.searchSeparated) {
+            Modifier.glassPanelMaterial(backdrop, panelBlur, containerColor, isLightTheme,
+                if (gates.searchSeparated) null else dampedDragAnimation, material, panelLayerSize, bottomBarMaterial)
         }
         val pressingTabs by remember(dampedDragAnimation) {
             derivedStateOf { dampedDragAnimation.pressProgress > BottomBarGlass.PRESS_THRESHOLD }
         }
         // At rest the indicator just overlays the already visible glass with accent glyphs.
         // Only a held/moving droplet needs its own refracted copy of the page behind those glyphs.
-        val samplePageForSelection = !bottomBarMaterial || pressingTabs
+        val samplePageForSelection = !bottomBarMaterial || (pressingTabs && !gates.searchSeparated)
         val refractionMaterial = if (samplePageForSelection) {
             remember(backdrop, panelBlur, containerColor, dampedDragAnimation, material,
                 refractionLayerSize, interactiveHighlight, bottomBarMaterial) {
-                glassRefractionMaterial(backdrop, panelBlur, containerColor, dampedDragAnimation,
+                Modifier.glassRefractionMaterial(backdrop, panelBlur, containerColor, dampedDragAnimation,
                     material, refractionLayerSize, bottomBarMaterial)
                     .then(interactiveHighlight.modifier)
             }
@@ -412,6 +420,15 @@ fun LiquidBottomTabs(
                 layout(child.width, child.height) { child.placeRelative(0, 0) }
             } else layout(0, 0) {}
         } else Modifier
+        // The retained, empty search slot may extend past the main capsule. Anchor the virtual
+        // full tab row at start; required sizing alone would centre its overflow and shift tabs.
+        val tabRowAnchor = if (detachedSearch) Modifier.wrapContentWidth(Alignment.Start, unbounded = true)
+            else Modifier
+
+        if (detachedSearch && material != null && gates.sharedSurface) {
+            val readControls = remember(readFrame) { { readFrame().controls } }
+            GlassBarFusion(Modifier.matchParentSize(), backdrop, material, isLightTheme, readControls)
+        }
 
         Row(
             Modifier
@@ -421,7 +438,7 @@ fun LiquidBottomTabs(
                     translationX = readPanelOffset()
                     translationY = readFrame().drop
                 }
-                .then(panelMaterial)
+                .then(if (gates.sharedSurface) Modifier else panelMaterial)
                 .then(interactiveHighlight.modifier)
                 // Required sizing preserves the outward rebound beyond incoming constraints.
                 // The shared policy bounds it to the gap; GlassHostView provides drawing bleed.
@@ -435,11 +452,12 @@ fun LiquidBottomTabs(
             // Only the cells fade, on the clamped resting width minus the panel's 4dp insets.
             // They must not stretch with the backplate's rebound.
             Row(
-                Modifier.then(expandedLayout)
-                    .collapseSize(optimizeCollapseRendering, density, widthPx = { readFrame().restingWidth - 8f * density.density })
+                Modifier.then(expandedLayout).then(tabRowAnchor)
+                    .collapseSize(optimizeCollapseRendering, density, required = detachedSearch,
+                        widthPx = { readFrame().restingWidth - 8f * density.density })
                     .fillMaxHeight().collapseAlpha(optimizeCollapseRendering) { readFrame().expandedAlpha },
                 verticalAlignment = Alignment.CenterVertically,
-                content = { leadingContent?.invoke(this); content() }
+                content = { leadingContent?.invoke(this); content.invoke(this, gates.searchSeparated) }
             )
         }
 
@@ -473,25 +491,27 @@ fun LiquidBottomTabs(
                 // The droplet refracts this layer, so its tabs narrow and fade with the visible row
                 // and stay pinned to the resting width.
                 Row(
-                    Modifier.collapseSize(optimizeCollapseRendering, density,
-                        widthPx = { readFrame().restingWidth - 8f * density.density })
+                    Modifier.then(tabRowAnchor)
+                        .collapseSize(optimizeCollapseRendering, density, required = detachedSearch,
+                            widthPx = { readFrame().restingWidth - 8f * density.density })
                         .fillMaxHeight().collapseAlpha(optimizeCollapseRendering) { readFrame().expandedAlpha },
                     verticalAlignment = Alignment.CenterVertically,
-                    content = { leadingContent?.invoke(this); (refractionContent ?: content).invoke(this) }
+                    content = {
+                        leadingContent?.invoke(this)
+                        (refractionContent ?: content).invoke(this, gates.searchSeparated)
+                    }
                 )
             }
         }
 
-        // AM++ scroll collapse: the droplet is the tab row's selection indicator, so it withdraws
-        // with that row. It is **omitted** rather than faded because `Modifier.alpha` is an inner
-        // layer here: the droplet's own surface, highlight and shadow are drawn by `drawBackdrop`
-        // and would escape the alpha, leaving a sliver on the capsule.
-        if (gates.expandedVisible) {
+        // The moving search face takes its own selection styling. Other indicators fade with
+        // their tabs and are omitted entirely once those tabs are no longer drawn.
+        if (gates.expandedVisible && (!gates.searchSeparated || selectedTabIndex() != tabsCount - 1)) {
             val pressedBackdrop = rememberCombinedBackdrop(backdrop, tabsBackdrop)
             val selectionBackdrop = if (samplePageForSelection) pressedBackdrop else tabsBackdrop
             val thumbMaterial = remember(selectionBackdrop, dampedDragAnimation, isLightTheme, isLtr, tabsCount,
                 selectionLayerSize, optimizeCollapseRendering, bottomBarMaterial) {
-                glassSelectionMaterial(selectionBackdrop, dampedDragAnimation, isLightTheme, isLtr, tabsCount,
+                Modifier.glassSelectionMaterial(selectionBackdrop, dampedDragAnimation, isLightTheme, isLtr, tabsCount,
                     selectionLayerSize, collapseOutline = optimizeCollapseRendering, bottomBarMaterial)
             }
             Box(
@@ -499,10 +519,14 @@ fun LiquidBottomTabs(
                     .padding(horizontal = 4f.dp)
                     .graphicsLayer {
                         val current = readFrame()
-                        val index = dampedDragAnimation.value.fastCoerceIn(0f, (tabsCount - 1).toFloat())
+                        val index = dampedDragAnimation.value.fastCoerceIn(0f, (current.geometry.count - 1).toFloat())
                         val panelOffset = readPanelOffset()
                         translationX = current.geometry.thumbTranslation(index, isLtr) + panelOffset
                         translationY = current.drop
+                        if (current.controls.searchSeparated) {
+                            alpha = current.expandedAlpha
+                            compositingStrategy = CompositingStrategy.ModulateAlpha
+                        }
                     }
                     .then(thumbMaterial)
                     // The thumb's width must follow the animated panel: `fillMaxWidth(1f / tabsCount)`
@@ -538,24 +562,55 @@ fun LiquidBottomTabs(
                     // Clip before clickable so the indication shares the material's capsule.
                     .clip(GlassCollapseShapes.capsule(optimizeCollapseRendering))
                     .then(
-                        if (interactive) Modifier.clickable(onClick = onExpandRequest!!) else Modifier
+                        if (interactive) Modifier.clickable(onClick = onExpandRequest) else Modifier
                     ),
                 contentAlignment = Alignment.Center,
                 content = { compactContent() }
             )
         }
+
+        if (detachedSearchContent != null && gates.searchSeparated) {
+            val searchLayerSize = if (reserveLayer) IntSize(
+                (maxOf(expandedTabWidth + 2f * panelInset, controlPx) + gapPx).fastRoundToInt(),
+                expandedPanelHeightPx.fastRoundToInt(),
+            ) else IntSize.Zero
+            val searchMaterial = if (gates.sharedSurface) Modifier else remember(
+                backdrop, panelBlur, containerColor, isLightTheme, material, searchLayerSize,
+            ) {
+                Modifier.glassPanelMaterial(backdrop, panelBlur, containerColor, isLightTheme,
+                    dampedDragAnimation = null, material, searchLayerSize, bottomBarMaterial = true)
+            }
+            val labelAlpha = remember(collapseProgressState) {
+                { GlassBarCollapsePolicy.searchLabelAlpha(collapseProgressState.value()) }
+            }
+            Box(
+                Modifier.align(Alignment.TopEnd)
+                    .graphicsLayer {
+                        val controls = readFrame().controls
+                        translationX = if (isLtr) -controls.searchEndInsetPx else controls.searchEndInsetPx
+                        translationY = controls.searchTop
+                    }
+                    .then(searchMaterial)
+                    .collapseSize(optimizeCollapseRendering, density,
+                        heightPx = { readFrame().controls.searchHeight })
+                    .collapseSize(optimizeCollapseRendering, density,
+                        widthPx = { readFrame().controls.searchWidth }),
+            ) {
+                detachedSearchContent(labelAlpha)
+            }
+        }
     }
 }
 
 // Material modifiers stay stable as the collapse changes layout bounds.
-private fun glassPanelMaterial(
+private fun Modifier.glassPanelMaterial(
     backdrop: Backdrop, panelBlur: androidx.compose.ui.unit.Dp, containerColor: Color, isLight: Boolean,
-    dampedDragAnimation: DampedDragAnimation, material: VibrantBlur?,
+    dampedDragAnimation: DampedDragAnimation?, material: VibrantBlur?,
     minLayerSize: IntSize, bottomBarMaterial: Boolean,
 ): Modifier {
     val shape = GlassCollapseShapes.capsule(material != null)
     val expansion = if (bottomBarMaterial) 16.dp else 8.dp
-    val panel = Modifier.drawBackdrop(
+    val panel = drawBackdrop(
         backdrop = backdrop,
         minLayerSize = material?.paddedSize(minLayerSize) ?: minLayerSize,
         clipCompositingStrategy = if (minLayerSize != IntSize.Zero) CompositingStrategy.Auto else CompositingStrategy.Offscreen,
@@ -568,22 +623,24 @@ private fun glassPanelMaterial(
             if (bottomBarMaterial) refract() else lens(24.dp.toPx(), 24.dp.toPx())
         },
         highlight = if (bottomBarMaterial) null else ({ Highlight.Default }),
-        layerBlock = {
-            val progress = dampedDragAnimation.pressProgress
-            val scale = dev.amenhancer.glass.GlassPressGeometry.panelScale(size.width, expansion.toPx(), progress)
-            scaleX = scale
-            scaleY = scale
+        shadow = if (bottomBarMaterial) null else ({ Shadow.Default }),
+        layerBlock = dampedDragAnimation?.let { animation ->
+            {
+                val scale = dev.amenhancer.glass.GlassPressGeometry.panelScale(size.width, expansion.toPx(), animation.pressProgress)
+                scaleX = scale
+                scaleY = scale
+            }
         },
         onDrawSurface = { drawRect(containerColor) },
     )
     return if (bottomBarMaterial) panel.rim(shape, isLight) else panel
 }
 
-private fun glassRefractionMaterial(
+private fun Modifier.glassRefractionMaterial(
     backdrop: Backdrop, panelBlur: androidx.compose.ui.unit.Dp, containerColor: Color,
     dampedDragAnimation: DampedDragAnimation, material: VibrantBlur?,
     minLayerSize: IntSize, bottomBarMaterial: Boolean,
-): Modifier = Modifier.drawBackdrop(
+): Modifier = drawBackdrop(
     backdrop = backdrop,
     minLayerSize = material?.paddedSize(minLayerSize) ?: minLayerSize,
     clipCompositingStrategy = if (minLayerSize != IntSize.Zero) CompositingStrategy.Auto else CompositingStrategy.Offscreen,
@@ -602,7 +659,7 @@ private fun glassRefractionMaterial(
     onDrawSurface = { drawRect(containerColor) }
 )
 
-private fun glassSelectionMaterial(
+private fun Modifier.glassSelectionMaterial(
     backdrop: Backdrop, dampedDragAnimation: DampedDragAnimation, isLightTheme: Boolean, isLtr: Boolean,
     tabsCount: Int, minLayerSize: IntSize, collapseOutline: Boolean, bottomBarMaterial: Boolean,
 ): Modifier {
@@ -613,7 +670,7 @@ private fun glassSelectionMaterial(
         drawOutline(shape.createOutline(size, layoutDirection, this), shade,
             alpha = 0.1f * (1f - dampedDragAnimation.pressProgress))
     }) else null
-    return Modifier.drawBackdrop(
+    return drawBackdrop(
         backdrop = backdrop,
         minLayerSize = minLayerSize,
         clipCompositingStrategy = if (minLayerSize != IntSize.Zero) CompositingStrategy.Auto else CompositingStrategy.Offscreen,
@@ -669,6 +726,8 @@ private data class CollapseGates(
     val compactVisible: Boolean,
     val compactInteractive: Boolean,
     val reserveLayer: Boolean,
+    val searchSeparated: Boolean,
+    val sharedSurface: Boolean,
 )
 
 /** The pressed light reads the same current frame as the panel and its selected thumb. */
@@ -697,7 +756,7 @@ private class PillCentre {
      */
     fun x(): Float {
         val current = frame?.invoke()
-        val panelWidth = current?.restingWidth ?: this.panelWidth
+        val panelWidth = current?.controls?.restingCapsuleWidth ?: this.panelWidth
         val tabWidth = current?.geometry?.tabWidth ?: this.tabWidth
         val t = (current?.progress ?: collapse).coerceIn(0f, 1f)
         val onTab = panelInset + (pillValue() + 0.5f) * tabWidth
